@@ -132,21 +132,25 @@ final class SwipeStore: ObservableObject {
         isLoading = true
 
         Task {
-            let result = await Task.detached(priority: .userInitiated) { () -> ([PHAsset], [PHAsset]) in
+            let result: LoadedDeck = await Task.detached(priority: .userInitiated) {
                 var cards = PhotoLibrary.loadDeck(order: order, filter: filter, excluding: reviewed)
                 if let source {
-                    let found = SourceReader.read(cards, known: known, albumsOnly: albumsOnly) { _ in }
-                    cards = cards.filter { found.sourceByID[$0.localIdentifier] == source }
+                    cards = Self.only(source, in: cards, known: known, albumsOnly: albumsOnly)
                 }
-                return (cards, PhotoLibrary.assets(withIDs: pendingIDs))
+                return LoadedDeck(cards: cards, pending: PhotoLibrary.assets(withIDs: pendingIDs))
             }.value
             guard thisLoad == loadNumber else { return }
             // The deck is hidden while loading, but re-check in case anything changed.
-            deck = result.0.filter { !saved.reviewed.contains($0.localIdentifier) }
+            deck = result.cards.filter { !saved.reviewed.contains($0.localIdentifier) }
             let stillPending = Set(saved.pendingDelete)
-            pendingDelete = result.1.filter { stillPending.contains($0.localIdentifier) }
+            pendingDelete = result.pending.filter { stillPending.contains($0.localIdentifier) }
             isLoading = false
         }
+    }
+
+    private struct LoadedDeck {
+        let cards: [PHAsset]
+        let pending: [PHAsset]
     }
 
     func startOver() {
@@ -175,33 +179,76 @@ final class SwipeStore: ObservableObject {
         let reviewed = saved.reviewed
         let known = knownSources
 
-        Task {
-            let result = await Task.detached(priority: .userInitiated) { () -> (SourceReader.Result, [SourceGroup]) in
-                let assets = PhotoLibrary.loadDeck(order: .newest, filter: .all, excluding: reviewed)
-                let found = SourceReader.read(assets, known: known) { value in
-                    Task { @MainActor in
-                        // Ignore a late update that arrives after the scan has finished.
-                        if let current = self.scanProgress, value > current { self.scanProgress = value }
-                    }
-                }
-                var counts: [String: Int] = [:]
-                for asset in assets {
-                    counts[found.sourceByID[asset.localIdentifier] ?? SourceReader.unknown, default: 0] += 1
-                }
-                let groups = counts
-                    .map { SourceGroup(name: $0.key, count: $0.value) }
-                    .sorted { $0.count == $1.count ? $0.name < $1.name : $0.count > $1.count }
-                return (found, groups)
-            }.value
-
-            sources = result.1
-            sourcesAreAlbums = result.0.usedAlbums
-            if !result.0.usedAlbums {
-                knownSources = result.0.sourceByID
-                write(knownSources, to: Self.sourcesURL)
+        let progress: @Sendable (Double) -> Void = { [weak self] value in
+            Task { @MainActor [weak self] in
+                self?.updateScan(to: value)
             }
-            scanProgress = nil
         }
+
+        Task {
+            let scan: SourceScan = await Task.detached(priority: .userInitiated) {
+                Self.runScan(reviewed: reviewed, known: known, progress: progress)
+            }.value
+            finishScan(scan)
+        }
+    }
+
+    /// Ignores a late update that arrives after the scan has finished.
+    private func updateScan(to value: Double) {
+        guard let current = scanProgress, value > current else { return }
+        scanProgress = value
+    }
+
+    private func finishScan(_ scan: SourceScan) {
+        sources = scan.groups
+        sourcesAreAlbums = scan.found.usedAlbums
+        if !scan.found.usedAlbums {
+            knownSources = scan.found.sourceByID
+            write(knownSources, to: Self.sourcesURL)
+        }
+        scanProgress = nil
+    }
+
+    nonisolated private static func only(
+        _ source: String,
+        in cards: [PHAsset],
+        known: [String: String],
+        albumsOnly: Bool
+    ) -> [PHAsset] {
+        let found = SourceReader.read(cards, known: known, albumsOnly: albumsOnly, progress: { _ in })
+        return cards.filter { (card: PHAsset) -> Bool in
+            found.sourceByID[card.localIdentifier] == source
+        }
+    }
+
+    private struct SourceScan {
+        let found: SourceReader.Result
+        let groups: [SourceGroup]
+    }
+
+    nonisolated private static func runScan(
+        reviewed: Set<String>,
+        known: [String: String],
+        progress: @escaping @Sendable (Double) -> Void
+    ) -> SourceScan {
+        let assets = PhotoLibrary.loadDeck(order: .newest, filter: .all, excluding: reviewed)
+        let found = SourceReader.read(assets, known: known, progress: progress)
+
+        var counts: [String: Int] = [:]
+        for asset in assets {
+            let name: String = found.sourceByID[asset.localIdentifier] ?? SourceReader.unknown
+            counts[name, default: 0] += 1
+        }
+
+        var groups: [SourceGroup] = []
+        for (name, count) in counts {
+            groups.append(SourceGroup(name: name, count: count))
+        }
+        groups.sort { (first: SourceGroup, second: SourceGroup) -> Bool in
+            if first.count != second.count { return first.count > second.count }
+            return first.name < second.name
+        }
+        return SourceScan(found: found, groups: groups)
     }
 
     // MARK: Decisions
