@@ -36,6 +36,7 @@ struct DeckScreen: View {
 
     @State private var albumAsset: AssetBox?
     @State private var showReview = false
+    @State private var showSources = false
     @State private var confirmStartOver = false
 
     /// How far a card must travel (points) before letting go counts as a swipe.
@@ -59,6 +60,9 @@ struct DeckScreen: View {
         .sheet(isPresented: $showReview) {
             ReviewScreen()
         }
+        .sheet(isPresented: $showSources) {
+            SourcePicker()
+        }
         .alert("Something went wrong", isPresented: errorShown) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -78,7 +82,7 @@ struct DeckScreen: View {
     /// Hidden while a sheet is open, because the sheet shows its own.
     private var errorShown: Binding<Bool> {
         Binding(
-            get: { store.errorMessage != nil && !showReview && albumAsset == nil },
+            get: { store.errorMessage != nil && !showReview && !showSources && albumAsset == nil },
             set: { if !$0 { store.errorMessage = nil } }
         )
     }
@@ -88,7 +92,8 @@ struct DeckScreen: View {
     private var header: some View {
         HStack {
             optionsMenu
-            Spacer()
+            Spacer(minLength: 8)
+            sortMenu
             Button {
                 showReview = true
             } label: {
@@ -107,10 +112,39 @@ struct DeckScreen: View {
         }
     }
 
+    private var sortMenu: some View {
+        Menu {
+            Picker("Sort", selection: Binding(get: { store.order }, set: { store.setOrder($0) })) {
+                ForEach(DeckOrder.allCases) { Text($0.rawValue).tag($0) }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.up.arrow.down")
+                Text(store.order.shortName)
+            }
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
+            .background(Color(white: 0.14), in: Capsule())
+        }
+        .accessibilityLabel("Sort, \(store.order.rawValue)")
+    }
+
+    private var countText: String {
+        if store.isLoading { return "Loading" }
+        if let source = store.source { return "\(source), \(store.deck.count)" }
+        return "\(store.deck.count) left"
+    }
+
     private var optionsMenu: some View {
         Menu {
-            Picker("Order", selection: Binding(get: { store.order }, set: { store.setOrder($0) })) {
-                ForEach(DeckOrder.allCases) { Text($0.rawValue).tag($0) }
+            Button("Choose a source", systemImage: "square.and.arrow.down") {
+                showSources = true
+            }
+            if store.source != nil {
+                Button("Show every source", systemImage: "xmark") {
+                    store.setSource(nil)
+                }
             }
             Picker("Show", selection: Binding(get: { store.filter }, set: { store.setFilter($0) })) {
                 ForEach(DeckFilter.allCases) { Text($0.rawValue).tag($0) }
@@ -121,8 +155,9 @@ struct DeckScreen: View {
             }
         } label: {
             HStack(spacing: 6) {
-                Text(store.isLoading ? "Loading" : "\(store.deck.count) left")
+                Text(countText)
                     .monospacedDigit()
+                    .lineLimit(1)
                 Image(systemName: "chevron.down")
                     .font(.caption.weight(.bold))
             }
@@ -157,7 +192,7 @@ struct DeckScreen: View {
         return PhotoImage(asset: asset, size: size)
             .overlay {
                 if isTop && asset.mediaType == .video {
-                    VideoOverlay(asset: asset, isCovered: albumAsset != nil || showReview)
+                    VideoOverlay(asset: asset, isCovered: albumAsset != nil || showReview || showSources)
                 }
             }
             .overlay(alignment: .bottomLeading) { dateLabel(asset).allowsHitTesting(false) }
@@ -222,13 +257,18 @@ struct DeckScreen: View {
 
     private var emptyState: some View {
         VStack(spacing: 10) {
-            Text("Nothing left to sort")
+            Text(store.source.map { "\($0) is done" } ?? "Nothing left to sort")
                 .font(.title2.bold())
             Text(store.pendingDelete.isEmpty
                  ? "New photos and videos will show up here next time you open the app."
                  : "Your delete pile is waiting for a final look.")
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
+            if store.source != nil {
+                Button("Choose another source") { showSources = true }
+                    .buttonStyle(.bordered)
+                    .padding(.top, 8)
+            }
             if !store.pendingDelete.isEmpty {
                 Button("Review \(store.pendingDelete.count) to delete") { showReview = true }
                     .buttonStyle(.bordered)

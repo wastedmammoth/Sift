@@ -1,6 +1,8 @@
 # Sift
 
 Swipe through your photos and videos. Left deletes, right keeps, up adds to an album. Tap a video to play it.
+Sort by newest, oldest or shuffled, or go through one source app at a time.
+The source feature uses undocumented iOS information, so this version isn't suitable for the App Store.
 Needs iOS 17 or later.
 
 ## Install with a Mac (Xcode 16 or later)

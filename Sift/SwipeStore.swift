@@ -37,12 +37,21 @@ final class SwipeStore: ObservableObject {
     @Published private(set) var filter: DeckFilter
     @Published var errorMessage: String?
 
+    /// Nil means every source.
+    @Published private(set) var source: String?
+    @Published private(set) var sources: [SourceGroup] = []
+    @Published private(set) var sourcesAreAlbums = false
+    /// Nil when no scan is running.
+    @Published private(set) var scanProgress: Double?
+    private var knownSources: [String: String] = [:]
+
     private var saved: SavedState
     private var loadNumber = 0
     private var backgroundToken: PHPersistentChangeToken?
 
     private static let saveQueue = DispatchQueue(label: "sift.save")
     private static let saveURL = URL.applicationSupportDirectory.appending(path: "sift-state.json")
+    private static let sourcesURL = URL.applicationSupportDirectory.appending(path: "sift-sources.json")
 
     init() {
         let defaults = UserDefaults.standard
@@ -53,6 +62,10 @@ final class SwipeStore: ObservableObject {
             saved = state
         } else {
             saved = SavedState()
+        }
+        if let data = try? Data(contentsOf: Self.sourcesURL),
+           let map = try? JSONDecoder().decode([String: String].self, from: data) {
+            knownSources = map
         }
         refreshAccess()
         if access == .full { reload() }
@@ -113,14 +126,19 @@ final class SwipeStore: ObservableObject {
         let filter = filter
         let reviewed = saved.reviewed
         let pendingIDs = saved.pendingDelete
+        let source = source
+        let known = knownSources
+        let albumsOnly = sourcesAreAlbums
         isLoading = true
 
         Task {
-            let result = await Task.detached(priority: .userInitiated) {
-                (
-                    PhotoLibrary.loadDeck(order: order, filter: filter, excluding: reviewed),
-                    PhotoLibrary.assets(withIDs: pendingIDs)
-                )
+            let result = await Task.detached(priority: .userInitiated) { () -> ([PHAsset], [PHAsset]) in
+                var cards = PhotoLibrary.loadDeck(order: order, filter: filter, excluding: reviewed)
+                if let source {
+                    let found = SourceReader.read(cards, known: known, albumsOnly: albumsOnly) { _ in }
+                    cards = cards.filter { found.sourceByID[$0.localIdentifier] == source }
+                }
+                return (cards, PhotoLibrary.assets(withIDs: pendingIDs))
             }.value
             guard thisLoad == loadNumber else { return }
             // The deck is hidden while loading, but re-check in case anything changed.
@@ -136,6 +154,54 @@ final class SwipeStore: ObservableObject {
         history = []
         save()
         reload()
+    }
+
+    // MARK: Sources
+
+    /// Picking a source shows photos and videos from it, so the count in the list matches the deck.
+    func setSource(_ name: String?) {
+        source = name
+        if name != nil {
+            filter = .all
+            UserDefaults.standard.set(filter.rawValue, forKey: "filter")
+        }
+        reload()
+    }
+
+    /// Lists each source with how many items are still unsorted.
+    func scanSources() {
+        guard scanProgress == nil else { return }
+        scanProgress = 0
+        let reviewed = saved.reviewed
+        let known = knownSources
+
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> (SourceReader.Result, [SourceGroup]) in
+                let assets = PhotoLibrary.loadDeck(order: .newest, filter: .all, excluding: reviewed)
+                let found = SourceReader.read(assets, known: known) { value in
+                    Task { @MainActor in
+                        // Ignore a late update that arrives after the scan has finished.
+                        if let current = self.scanProgress, value > current { self.scanProgress = value }
+                    }
+                }
+                var counts: [String: Int] = [:]
+                for asset in assets {
+                    counts[found.sourceByID[asset.localIdentifier] ?? SourceReader.unknown, default: 0] += 1
+                }
+                let groups = counts
+                    .map { SourceGroup(name: $0.key, count: $0.value) }
+                    .sorted { $0.count == $1.count ? $0.name < $1.name : $0.count > $1.count }
+                return (found, groups)
+            }.value
+
+            sources = result.1
+            sourcesAreAlbums = result.0.usedAlbums
+            if !result.0.usedAlbums {
+                knownSources = result.0.sourceByID
+                write(knownSources, to: Self.sourcesURL)
+            }
+            scanProgress = nil
+        }
     }
 
     // MARK: Decisions
@@ -265,8 +331,10 @@ final class SwipeStore: ObservableObject {
     // MARK: Saving
 
     private func save() {
-        let state = saved
-        let url = Self.saveURL
+        write(saved, to: Self.saveURL)
+    }
+
+    private func write<Value: Encodable>(_ state: Value, to url: URL) {
         Self.saveQueue.async {
             try? FileManager.default.createDirectory(
                 at: url.deletingLastPathComponent(),

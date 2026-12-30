@@ -14,6 +14,14 @@ enum DeckOrder: String, CaseIterable, Identifiable {
     case oldest = "Oldest first"
     case shuffled = "Shuffled"
     var id: String { rawValue }
+
+    var shortName: String {
+        switch self {
+        case .newest: return "Newest"
+        case .oldest: return "Oldest"
+        case .shuffled: return "Shuffled"
+        }
+    }
 }
 
 enum DeckFilter: String, CaseIterable, Identifiable {
